@@ -458,3 +458,276 @@ class TestIndexDotPaths:
         indexes = generate_indexes(load_manifest(manifest_path))
         assert root / ".github" / "index.md" in indexes
         assert ".hidden.md" in indexes[root / "index.md"]
+
+
+# ---------------------------------------------------------------------------
+# Folder descriptions (manifest `index` block)
+# ---------------------------------------------------------------------------
+
+
+def _write_index_manifest(tmp_path: Path, index_block: dict[str, object]) -> Path:
+    """Write a manifest whose single root is ``tmp_path / "root"``."""
+    import yaml
+
+    root = tmp_path / "root"
+    root.mkdir(exist_ok=True)
+    data: dict[str, object] = {
+        "okf_version": "0.1",
+        "base": {
+            "name": "test-base",
+            "roots": [{"path": root.as_posix()}],
+            "reserved_files": {"index": "index.md", "log": "log.md"},
+        },
+    }
+    if index_block:
+        data["index"] = index_block
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(yaml.dump(data, allow_unicode=True), encoding="utf-8")
+    return manifest_path
+
+
+_FOLDER_MAP_HEADER = (
+    "---\nx-acme-folders:\n  company: Plan and team.\n  sales: 42\n---\n"
+)
+
+
+class TestBuildIndexContentSubdirDescriptions:
+    def test_build_index_content_subdir_description_rendered(
+        self, tmp_path: Path
+    ) -> None:
+        content = build_index_content(tmp_path, [], ["a", "b"], {"a": "About A."})
+        assert content == "- [a/](a/index.md) — About A.\n- [b/](b/index.md)\n"
+
+    def test_build_index_content_no_descriptions_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        assert build_index_content(tmp_path, [], ["a"], {}) == build_index_content(
+            tmp_path, [], ["a"]
+        )
+
+
+class TestGenerateIndexesFolderDescriptions:
+    def test_generate_indexes_main_page_description_used(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(tmp_path, {"folder_main_page": True})
+        root = tmp_path / "root"
+        make_md(
+            root / "company" / "decisions" / "decisions.md",
+            "---\ntype: Overview\ntitle: Decisions\n"
+            "description: One record per decision.\n---\n",
+        )
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        assert indexes[root / "company" / "index.md"] == (
+            "- [decisions/](decisions/index.md) — One record per decision.\n"
+        )
+        # `company/` has no company/company.md: no description.
+        assert indexes[root / "index.md"] == "- [company/](company/index.md)\n"
+
+    def test_generate_indexes_main_page_without_description_bare(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(tmp_path, {"folder_main_page": True})
+        root = tmp_path / "root"
+        make_md(root / "sub" / "sub.md", "---\ntype: Overview\ntitle: Sub\n---\n")
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        assert indexes[root / "index.md"] == "- [sub/](sub/index.md)\n"
+
+    def test_generate_indexes_excluded_main_page_ignored(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(tmp_path, {"folder_main_page": True})
+        root = tmp_path / "root"
+        make_md(root / "sub" / "a.md", "---\ntype: Reference\ntitle: A\n---\n")
+        make_md(
+            root / "sub" / "sub.md",
+            "---\ntype: Overview\ndescription: Hidden.\n---\n",
+        )
+        manifest = load_manifest(manifest_path)
+        manifest.base.roots[0].exclude_patterns.append("sub/sub.md")
+
+        indexes = generate_indexes(manifest)
+
+        assert indexes[root / "index.md"] == "- [sub/](sub/index.md)\n"
+
+    def test_generate_indexes_root_map_describes_top_level_folders(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(
+            tmp_path, {"root_folder_map": "x-acme-folders"}
+        )
+        root = tmp_path / "root"
+        make_md(root / "index.md", _FOLDER_MAP_HEADER)
+        make_md(root / "company" / "a.md", "---\ntype: Reference\ntitle: A\n---\n")
+        make_md(root / "sales" / "b.md", "---\ntype: Reference\ntitle: B\n---\n")
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        # `sales` maps to a non-string value: left out, not stringified.
+        # The root frontmatter is kept above the body (OKF v0.3 §8.1).
+        assert indexes[root / "index.md"] == _FOLDER_MAP_HEADER + "\n" + (
+            "- [company/](company/index.md) — Plan and team.\n"
+            "- [sales/](sales/index.md)\n"
+        )
+
+    def test_generate_indexes_root_map_only_for_direct_subfolders(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(
+            tmp_path, {"root_folder_map": "x-acme-folders"}
+        )
+        root = tmp_path / "root"
+        make_md(root / "index.md", _FOLDER_MAP_HEADER)
+        make_md(
+            root / "other" / "company" / "a.md",
+            "---\ntype: Reference\ntitle: A\n---\n",
+        )
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        assert indexes[root / "other" / "index.md"] == (
+            "- [company/](company/index.md)\n"
+        )
+
+    def test_generate_indexes_root_map_wins_over_main_page(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(
+            tmp_path,
+            {"folder_main_page": True, "root_folder_map": "x-acme-folders"},
+        )
+        root = tmp_path / "root"
+        make_md(root / "index.md", _FOLDER_MAP_HEADER)
+        make_md(
+            root / "company" / "company.md",
+            "---\ntype: Overview\ndescription: From the main page.\n---\n",
+        )
+        make_md(
+            root / "sales" / "sales.md",
+            "---\ntype: Overview\ndescription: Sales main page.\n---\n",
+        )
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        assert indexes[root / "index.md"] == _FOLDER_MAP_HEADER + "\n" + (
+            "- [company/](company/index.md) — Plan and team.\n"
+            "- [sales/](sales/index.md) — Sales main page.\n"
+        )
+
+    def test_generate_indexes_root_map_missing_index_or_key_bare(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(
+            tmp_path, {"root_folder_map": "x-other-key"}
+        )
+        root = tmp_path / "root"
+        make_md(root / "company" / "a.md", "---\ntype: Reference\ntitle: A\n---\n")
+        manifest = load_manifest(manifest_path)
+
+        # No root index.md at all.
+        assert generate_indexes(manifest)[root / "index.md"] == (
+            "- [company/](company/index.md)\n"
+        )
+
+        # Root index.md present, but without the configured key.
+        make_md(root / "index.md", _FOLDER_MAP_HEADER)
+        expected = _FOLDER_MAP_HEADER + "\n- [company/](company/index.md)\n"
+        assert generate_indexes(manifest)[root / "index.md"] == expected
+
+    def test_generate_indexes_without_index_block_output_unchanged(
+        self, tmp_path: Path, make_md: Callable[[Path, str], Path]
+    ) -> None:
+        manifest_path = _write_index_manifest(tmp_path, {})
+        root = tmp_path / "root"
+        make_md(root / "index.md", _FOLDER_MAP_HEADER)
+        make_md(
+            root / "company" / "company.md",
+            "---\ntype: Overview\ntitle: Company\ndescription: Main page.\n---\n",
+        )
+        make_md(root / "a.md", "---\ntype: Reference\ntitle: A\ndescription: D\n---\n")
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        assert indexes[root / "index.md"] == _FOLDER_MAP_HEADER + "\n" + (
+            "- [company/](company/index.md)\n- [A](a.md) — D\n"
+        )
+        assert indexes[root / "company" / "index.md"] == (
+            "- [Company](company.md) — Main page.\n"
+        )
+
+
+# ---------------------------------------------------------------------------
+# OKF v0.3 and folder descriptions together
+# ---------------------------------------------------------------------------
+
+
+class TestFolderDescriptionsOn03:
+    """The root header that holds the folder map survives its own regeneration."""
+
+    _HEADER = (
+        "---\n"
+        'okf_version: "0.3"\n'
+        "title: Acme   # kept as written\n"
+        "x-acme-folders:\n"
+        "  company: Plan and team.\n"
+        "  .github: Never listed.\n"
+        "---\n"
+    )
+
+    def _bundle(self, tmp_path: Path) -> tuple[Path, Path]:
+        manifest_path, root = _versioned_manifest(tmp_path, "0.3")
+        manifest_path.write_text(
+            manifest_path.read_text(encoding="utf-8")
+            + "index:\n  folder_main_page: true\n  root_folder_map: x-acme-folders\n",
+            encoding="utf-8",
+        )
+        (root / "index.md").write_text(self._HEADER + "# Old\n", encoding="utf-8")
+        (root / "company").mkdir()
+        (root / "company" / "a.md").write_text("---\ntype: X\n---\n", encoding="utf-8")
+        (root / "sales").mkdir()
+        (root / "sales" / "sales.md").write_text(
+            "---\ntype: X\ndescription: Sales main page.\n---\n", encoding="utf-8"
+        )
+        (root / ".github").mkdir()
+        (root / ".github" / "x.md").write_text("# x\n", encoding="utf-8")
+        return manifest_path, root
+
+    def test_header_kept_and_folders_described(self, tmp_path: Path) -> None:
+        manifest_path, root = self._bundle(tmp_path)
+
+        indexes = generate_indexes(load_manifest(manifest_path))
+
+        assert set(indexes) == {
+            root / "index.md",
+            root / "company" / "index.md",
+            root / "sales" / "index.md",
+        }
+        assert indexes[root / "index.md"] == self._HEADER + (
+            "\n"
+            "- [company/](company/index.md) — Plan and team.\n"
+            "- [sales/](sales/index.md) — Sales main page.\n"
+        )
+
+    def test_apply_is_stable_and_conformant(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        manifest_path, root = self._bundle(tmp_path)
+        args = build_parser().parse_args(
+            ["index", "--manifest", str(manifest_path), "--apply"]
+        )
+
+        assert _cmd_index(args) == 0
+        written = (root / "index.md").read_text(encoding="utf-8")
+        assert "Plan and team." in written
+
+        capsys.readouterr()
+        assert _cmd_index(args) == 0
+        assert "index.md up to date" in capsys.readouterr().out
+        assert (root / "index.md").read_text(encoding="utf-8") == written
+
+        diags, _ = run_validate(manifest_path, [root])
+        assert "R001" not in {d.code for d in diags}
